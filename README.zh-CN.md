@@ -1,10 +1,18 @@
 # LunBridge
 
+[English](README.md) | 简体中文
+
 LunBridge 是运行在支持 USB Device Mode 的 Linux 设备上的轻量 USB 存储网关。它通过标准 Linux USB Gadget Mass Storage 功能，把本地 exFAT 磁盘镜像呈现给 USB Host；任务完成后，再通过 SSH 和 rsync 将文件导出到存储服务器。
 
 默认后端是通过 Linux loop 设备连接的 GPT/exFAT 本地镜像。USB Host 在任务期间只写入网关本地镜像，不依赖网络或存储服务器的实时响应。任务完成后执行 `lunbridge export`，命令会软断开 USB、独占挂载镜像、把原始目录树复制到配置的存储服务器、执行 checksum 校验、按配置删除已验证的源文件，最后重新连接 USB。需要直接使用远程块设备时可以选择 iSCSI 后端。
 
-LunBridge 保留原始文件名、文件内容和目录结构，不进行分类、重命名、转码、去重、索引或媒体管理。项目不包含 WebUI、数据库、REST API 或自定义存储协议。
+LunBridge 保留原始文件名、文件内容和目录结构。
+
+## 使用场景
+
+这个项目最初用于把 PS5 的截图和录像通过 Jetson 网关传到我自己的 NAS：先由 PS5 写入网关的本地虚拟 U 盘，复制完成后，再执行批量导出。
+
+它也适用于其他需要通过 USB 存储设备导出文件的场景。网关可以采用其他支持 USB Device Mode 的 Linux 硬件，导出目标可以是 NAS 或提供 SSH/rsync 的服务器。USB Host 需要支持所提供的存储设备和 exFAT 文件系统，兼容性应在实际设备上验证。
 
 ## 一致性要求
 
@@ -14,9 +22,13 @@ LunBridge 保留原始文件名、文件内容和目录结构，不进行分类�
 
 ## 快速开始
 
+在支持 ConfigFS Mass Storage 的 Ubuntu/Debian 网关上执行。`80G` 为示例容量，请根据可用空间调整；完整准备步骤见 [部署文档](docs/deployment.md)。
+
 ```bash
 sudo apt-get update
-sudo apt-get install --yes exfatprogs exfat-fuse rsync openssh-client util-linux fdisk udev kmod
+sudo apt-get install --yes git exfatprogs exfat-fuse rsync openssh-client util-linux fdisk udev kmod
+git clone https://github.com/Nishikori-Yui/lunbridge.git
+cd lunbridge
 sudo ./scripts/install.sh
 sudo lunbridge-create-image /var/lib/lunbridge/storage.img 80G
 sudoedit /etc/lunbridge/lunbridge.conf
@@ -30,19 +42,20 @@ sudo lunbridge status
 
 ## 命令
 
-```text
-lunbridge attach
-lunbridge start
-lunbridge status
-lunbridge monitor
-lunbridge stop
-lunbridge detach
-lunbridge restore
-lunbridge export
-lunbridge wait-idle
-lunbridge disconnect
-lunbridge reconnect
-```
+| 命令 | 用途 |
+| --- | --- |
+| `lunbridge start` | 连接后端并启动 USB Gadget |
+| `lunbridge stop` | 移除 Gadget，并恢复此前运行的原有服务 |
+| `lunbridge status` | 查看后端和 USB 状态 |
+| `lunbridge monitor` | 每秒更新读写速度 |
+| `lunbridge export` | 软断开、复制、校验、按配置清理源文件并重新连接 |
+| `lunbridge disconnect` / `reconnect` | 软断开或重新连接 USB |
+| `lunbridge wait-idle` | 只等待低流量门控通过 |
+| `lunbridge attach` / `detach` | 单独连接或释放存储后端 |
+| `lunbridge restore` | 移除 Gadget，并明确启动配置的原有服务 |
+| `lunbridge help` | 查看命令帮助 |
+
+除 `help` 外，以上命令均需 root 权限，例如 `sudo lunbridge export`。启用 systemd 后，使用 `systemctl start/stop lunbridge.service` 管理服务；停止服务也会释放存储后端。
 
 `lunbridge monitor` 在同一终端行更新活动块设备的速度和本次监控开始以来的写入量，不会断开 USB，也不会修改文件。
 
@@ -50,6 +63,7 @@ lunbridge reconnect
 
 - [架构](docs/architecture.md)
 - [部署](docs/deployment.md)
+- [中文部署说明](docs/deployment.zh-CN.md)
 - [存储服务器配置](docs/server-setup.md)
 - [故障排查](docs/troubleshooting.md)
 - [环境探测模板](docs/environment-discovery.md)
@@ -57,8 +71,8 @@ lunbridge reconnect
 - [参考资料](docs/references.md)
 - [配置示例](config/lunbridge.conf.example)
 
-仓库包含可丢弃的行为测试。USB Host 兼容性、协商速度、持续吞吐量和文件系统行为取决于具体硬件、内核、线材、Host 及存储服务器，每个部署都需要单独实测。
+部署文档包含测试步骤和故障排查方法。
 
 ## 许可证
 
-LunBridge 原创代码和文档采用 [MIT 许可证](LICENSE)。外部 Linux 内核源码及其衍生模块遵循上游许可证，不包含在本仓库中。
+LunBridge 采用 [MIT 许可证](LICENSE)。可选内核模块的源码和许可说明见 [iSCSI 模块构建文档](docs/optional-iscsi-modules.md#source-and-licensing)。

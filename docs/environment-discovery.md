@@ -1,59 +1,68 @@
 # Environment discovery
 
-Use this checklist before each deployment. Keep machine-specific results in a private operations note; do not commit private addresses, usernames, serial numbers, MAC addresses, credentials, vendor source archives, or storage layouts.
+Run these checks on the Linux gateway before installation. They establish kernel and hardware capabilities; file transfer and USB host compatibility are checked separately.
 
-## Gateway
+## System and management connection
 
-    cat /etc/os-release
-    uname -a
-    uname -m
-    free -h
-    lsblk -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINTS
-    df -h
-    ip -br addr
-    ip route
+```bash
+cat /etc/os-release
+uname -a
+uname -m
+free -h
+lsblk -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINTS
+df -h
+ip -br addr
+ip route
+```
 
-Record the operating system, architecture, kernel release, memory, storage, management interface, and route used for administration. Confirm that management access uses an independent path before changing USB Device Mode.
+Identify the operating system, kernel, available storage, and interface used for administration. The management connection must remain available when LunBridge changes the USB gadget.
 
 ## USB Device Mode
 
-    ls -l /sys/class/udc
-    cat /sys/class/udc/*/maximum_speed
-    cat /sys/class/udc/*/current_speed 2>/dev/null || true
-    cat /sys/class/udc/*/state 2>/dev/null || true
-    mountpoint /sys/kernel/config
-    ls -la /sys/kernel/config/usb_gadget
-    lsmod | grep -E 'libcomposite|usb_f_mass_storage' || true
-    systemctl list-units --type=service --state=running | grep -Ei 'usb|gadget|device.mode' || true
+```bash
+ls -l /sys/class/udc
+cat /sys/class/udc/*/maximum_speed
+cat /sys/class/udc/*/current_speed 2>/dev/null || true
+cat /sys/class/udc/*/state 2>/dev/null || true
+mountpoint /sys/kernel/config
+ls -la /sys/kernel/config/usb_gadget
+lsmod | grep -E 'libcomposite|usb_f_mass_storage' || true
+systemctl list-units --type=service --state=running | grep -Ei 'usb|gadget|device.mode' || true
+```
 
-Identify the UDC, maximum speed, existing ConfigFS gadgets, and service that owns them. Record how to restore that service. Do not remove an unknown gadget.
+Identify the controller, its maximum speed, existing gadgets, and any service that manages them. Module listings alone are inconclusive when support is built into the kernel. The negotiated speed is meaningful only with a host connected.
 
-## Required tools
+## Filesystem and userspace tools
 
-    command -v bash mount findmnt lsblk losetup rsync ssh flock
-    command -v mkfs.exfat mount.exfat-fuse || true
-    grep -qw exfat /proc/filesystems || true
+```bash
+bash --version
+rsync --version
+command -v mount findmnt lsblk losetup flock fallocate sfdisk udevadm
+command -v mkfs.exfat
+command -v mount.exfat-fuse || true
+grep -w exfat /proc/filesystems || true
+```
 
-Local mode needs an exFAT formatter and mount helper, loop-device support, SSH, rsync, and util-linux. iSCSI additionally needs open-iscsi and a matching iscsi_tcp transport.
+LunBridge needs Bash 4 or later and rsync 3.2 or later. Image creation needs an exFAT formatter, loop support, and the tools listed above. Export needs an exFAT mount driver; a kernel module may need loading before it appears in `/proc/filesystems`, or the installed FUSE helper can provide mounting.
 
 ## Optional iSCSI
 
-    cat /etc/iscsi/initiatorname.iscsi 2>/dev/null || true
-    iscsiadm -m session 2>/dev/null || true
-    ls /sys/class/scsi_host 2>/dev/null || true
+```bash
+cat /etc/iscsi/initiatorname.iscsi 2>/dev/null || true
+command -v iscsiadm || true
+sudo iscsiadm -m session 2>/dev/null || true
+```
 
-The storage administrator supplies the portal, target IQN, LUN number, access policy, and CHAP requirements. Verify the exact block device before exposing it through USB.
+The server administrator supplies the portal, target IQN, numeric LUN mapping, and authentication requirements. Kernel transport requirements are described in the [module guide](optional-iscsi-modules.md).
 
-## Validation record
+## Deployment validation
 
-Record deployment-specific results separately from capability checks:
+Validate with a dedicated test image and disposable files:
 
-- UDC exists and supports the selected speed.
-- ConfigFS Mass Storage can be created and removed without losing management access.
-- A disposable local image can be created, exposed, written, disconnected, mounted exclusively, read back, and removed.
-- The selected USB Host recognizes the device and reads and writes the expected filesystem.
-- Export preserves names, contents, and directory structure.
-- Checksum verification, source cleanup, failure retention, and reconnect behavior pass.
-- Sustained throughput is measured independently for USB, local storage, network, and server destination.
+1. Start and stop the gadget while retaining management access.
+2. Check recognition, negotiated USB speed, and host read/write behavior.
+3. Export files and compare the resulting names, contents, and directory structure.
+4. Test optional source cleanup and reconnect behavior.
+5. Measure USB writes and network export separately for the intended workload.
 
-Do not describe a capability check as proof of host compatibility or data integrity. Keep private test results outside public documentation unless intentionally generalized.
+Include kernel version, controller capabilities, and test conditions when reporting a problem. Redact addresses, account names, device identifiers, and credentials from shared logs.

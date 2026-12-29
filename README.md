@@ -1,10 +1,18 @@
 # LunBridge
 
+English | [简体中文](README.zh-CN.md)
+
 LunBridge is a lightweight USB storage gateway for Linux devices that support USB Device Mode. It presents a local exFAT disk image through the standard Linux USB Gadget Mass Storage function, then exports completed batches to a storage server over SSH and rsync.
 
 The default backend is a reserved GPT/exFAT image attached through a Linux loop device. The USB host writes to the local image during its task. After the host finishes, `lunbridge export` disconnects USB, mounts the image exclusively, copies the original directory tree to the configured storage server, verifies the destination with checksums, optionally removes verified source files, and reconnects USB. An iSCSI backend is available when a remote block device is preferred.
 
-LunBridge keeps the original file names, file contents, and directory structure. It does not classify, rename, transcode, deduplicate, index, or manage media. It has no web interface, database, REST API, or custom storage protocol.
+LunBridge preserves the original file names, contents, and directory structure.
+
+## Use cases
+
+I built LunBridge to move PS5 screenshots and video captures through a Jetson gateway to my own NAS. The PS5 writes to a local virtual USB drive, then a batch export sends the completed files to the NAS.
+
+The same workflow can serve other devices that export files to USB storage. The gateway can use other Linux hardware with USB Device Mode, and the destination can be any NAS or server providing SSH and rsync. Each USB host must support the presented storage device and exFAT filesystem; validate compatibility on the intended equipment.
 
 ## Safety model
 
@@ -14,9 +22,13 @@ Export is explicit. The low-I/O gate only prevents an immediate disconnect durin
 
 ## Quick start
 
+Run on an Ubuntu/Debian gateway with ConfigFS Mass Storage support. The example uses an `80G` image; adjust it to available space. See [deployment](docs/deployment.md) for prerequisites and configuration.
+
 ```bash
 sudo apt-get update
-sudo apt-get install --yes exfatprogs exfat-fuse rsync openssh-client util-linux fdisk udev kmod
+sudo apt-get install --yes git exfatprogs exfat-fuse rsync openssh-client util-linux fdisk udev kmod
+git clone https://github.com/Nishikori-Yui/lunbridge.git
+cd lunbridge
 sudo ./scripts/install.sh
 sudo lunbridge-create-image /var/lib/lunbridge/storage.img 80G
 sudoedit /etc/lunbridge/lunbridge.conf
@@ -30,19 +42,20 @@ Set `LUNBRIDGE_BACKEND=file` and `BACKING_FILE` to the image created for this de
 
 ## Commands
 
-```text
-lunbridge attach
-lunbridge start
-lunbridge status
-lunbridge monitor
-lunbridge stop
-lunbridge detach
-lunbridge restore
-lunbridge export
-lunbridge wait-idle
-lunbridge disconnect
-lunbridge reconnect
-```
+| Command | Purpose |
+| --- | --- |
+| `lunbridge start` | Attach the backend and start the USB gadget |
+| `lunbridge stop` | Remove the gadget and restore the previously active service |
+| `lunbridge status` | Show backend and USB state |
+| `lunbridge monitor` | Update read/write rates every second |
+| `lunbridge export` | Disconnect, copy, verify, optionally clean up sources, and reconnect |
+| `lunbridge disconnect` / `reconnect` | Softly disconnect or reconnect USB |
+| `lunbridge wait-idle` | Wait for the low-I/O gate without disconnecting |
+| `lunbridge attach` / `detach` | Attach or release the backend separately |
+| `lunbridge restore` | Remove the gadget and explicitly start the configured original service |
+| `lunbridge help` | Show command help |
+
+All commands except `help` require root, for example `sudo lunbridge export`. With systemd enabled, use `systemctl start/stop lunbridge.service` to manage the service; stopping it also releases the backend.
 
 `lunbridge monitor` updates one terminal line with the active block device rate and the write total observed since monitoring started. It does not disconnect USB or change files.
 
@@ -50,6 +63,7 @@ lunbridge reconnect
 
 - [Architecture](docs/architecture.md)
 - [Deployment](docs/deployment.md)
+- [中文部署说明](docs/deployment.zh-CN.md)
 - [Storage server setup](docs/server-setup.md)
 - [Troubleshooting](docs/troubleshooting.md)
 - [Environment discovery template](docs/environment-discovery.md)
@@ -57,8 +71,8 @@ lunbridge reconnect
 - [References](docs/references.md)
 - [Example configuration](config/lunbridge.conf.example)
 
-The repository includes disposable behavior tests. Physical USB host compatibility, negotiated speed, sustained throughput, and filesystem behavior depend on the selected hardware, kernel, cable, host, and storage server and must be tested in each deployment.
+The deployment guide includes test procedures and troubleshooting information.
 
 ## License
 
-Original LunBridge code and documentation are licensed under the [MIT License](LICENSE). External Linux kernel source and derived modules retain their upstream licenses and are not included in this repository.
+LunBridge is licensed under the [MIT License](LICENSE). Source and licensing details for optional kernel modules are covered in the [iSCSI module guide](docs/optional-iscsi-modules.md#source-and-licensing).

@@ -1,39 +1,63 @@
-# Optional iSCSI kernel modules and publication
+# Optional iSCSI kernel modules
 
-The default local-staging backend does not use open-iscsi or the iSCSI TCP transport. Optional transport modules can remain installed without an active session. This helper is for kernels that omit the transport and is not part of normal local deployment.
+The iSCSI backend requires the kernel's `iscsi_tcp` transport. Local staging and SSH/rsync export do not use it.
 
-## Reproducible compilation
+Check whether the transport is already available before building modules:
 
-Provide the exact matching Linux source release and the installed, prepared headers for the running kernel. Their configuration, generated headers and Module.symvers must match the running kernel ABI. A matching release string alone is not sufficient. Do not substitute generic distribution headers for a customized kernel.
+```bash
+sudo modprobe iscsi_tcp
+```
+
+If the module is missing, install the matching module package from the gateway's kernel distributor first. The build helper is intended for customized kernels where a suitable package is unavailable.
+
+## Build requirements
+
+The source tree, prepared build headers, configuration, and `Module.symvers` must match the kernel that will load the modules. The release string alone does not establish ABI compatibility. Obtain these files from the kernel distributor; `modules_prepare` alone does not generate `Module.symvers`.
+
+Run the helper on the Linux gateway with a compiler toolchain compatible with its kernel:
 
 ```bash
 sudo apt-get install --yes build-essential libelf-dev kmod
-# Obtain matching source and headers from the kernel distributor.
 KERNEL_SOURCE="/path/to/extracted/matching-kernel-source"
 OUTPUT="/tmp/lunbridge-iscsi-modules"
 ./scripts/build-iscsi-modules.sh "$KERNEL_SOURCE" "$OUTPUT"
 ```
 
-The output directory must not exist. The helper creates a module target list, symlinks the four upstream C files and their local header into a new build directory, and compiles against `/lib/modules/$(uname -r)/build`. It checks each module's vermagic release and records hashes. It does not install or load anything, change kernel source, disable signature enforcement, change boot configuration, or rebuild the whole kernel. KERNEL_BUILD, KERNEL_RELEASE and JOBS may be set explicitly when needed.
+The output directory must be new. By default, the helper builds against `/lib/modules/$(uname -r)/build`. The environment variables `KERNEL_BUILD`, `KERNEL_RELEASE`, and `JOBS` select a different build directory, expected release, or parallel job count.
 
-The four modules are scsi_transport_iscsi, libiscsi, libiscsi_tcp and iscsi_tcp. The helper is designed to compile them against a deployment's matching installed headers. Run it and verify the output before installing anything.
+## Build output
 
-If selecting iSCSI later, inspect the resulting modules and install them deliberately:
+The helper links the following files from the supplied source tree into the output directory:
+
+```text
+drivers/scsi/scsi_transport_iscsi.c
+drivers/scsi/libiscsi.c
+drivers/scsi/libiscsi_tcp.c
+drivers/scsi/iscsi_tcp.c
+drivers/scsi/iscsi_tcp.h
+```
+
+It builds `scsi_transport_iscsi.ko`, `libiscsi.ko`, `libiscsi_tcp.ko`, and `iscsi_tcp.ko`, checks the release portion of each module's `vermagic`, and writes `SHA256SUMS`. Successful compilation and a matching release are preliminary checks; the kernel still validates modules when loading them.
+
+The helper does not install or load modules. The supplied kernel source remains unchanged.
+
+## Installation
+
+Review the build output before installation. For a build targeting the running kernel:
 
 ```bash
 KERNEL_RELEASE="$(uname -r)"
+modinfo "$OUTPUT/iscsi_tcp.ko"
 sudo install -d -m 0755 "/lib/modules/$KERNEL_RELEASE/extra/lunbridge"
 sudo install -m 0644 "$OUTPUT"/*.ko "/lib/modules/$KERNEL_RELEASE/extra/lunbridge/"
 sudo depmod -a "$KERNEL_RELEASE"
 sudo modprobe iscsi_tcp
 ```
 
-Use the platform's normal module signing procedure when signature enforcement requires it. Rebuild against matching headers after a kernel upgrade. Loading is unnecessary while LUNBRIDGE_BACKEND=file.
+Follow the kernel distributor's module-signing procedure if signature enforcement is enabled. Rebuild against matching source and headers after a kernel upgrade.
 
-## What belongs in Git
+## Source and licensing
 
-Keep the original LunBridge shell helper, build instructions, dependency/version notes and narrowly scoped patches, if any. The tested helper reuses upstream source without modifying it. Keep downloaded source bundles, object files, .ko binaries, disk images, private kernel/configuration backups and SSH identities outside Git; .gitignore excludes common artifacts.
+The [build helper](../scripts/build-iscsi-modules.sh) is part of LunBridge and is covered by the project's [MIT License](../LICENSE). Kernel source is obtained separately, and the generated modules retain the upstream kernel's licensing terms. Neither kernel source archives nor compiled modules are distributed with LunBridge.
 
-Original LunBridge code and documentation are licensed under the [MIT License](../LICENSE). Linux source and derived kernel modules retain their upstream license obligations; the project license does not relicense upstream kernel code. This repository includes the build helper and instructions only, without kernel source archives or compiled modules.
-
-Upstream guidance: https://www.kernel.org/doc/html/latest/process/license-rules.html
+See the upstream [external module build guide](https://docs.kernel.org/kbuild/modules.html) and [kernel licensing documentation](https://docs.kernel.org/process/license-rules.html).

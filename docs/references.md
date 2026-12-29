@@ -8,6 +8,5 @@ References are links to upstream documentation, not bundled copies.
 - Linux block statistics: https://www.kernel.org/doc/html/latest/block/stat.html — sector counters are cumulative and sectors are 512 bytes; in-flight requests are a current gauge. The low-I/O gate uses sector deltas and the in-flight field, not absolute counter values.
 
 - util-linux losetup manual: https://man7.org/linux/man-pages/man8/losetup.8.html — loop devices expose regular images as block devices; --nooverlap prevents a second mapping of the same backing image.
-- e2fsprogs resize2fs manual: https://man7.org/linux/man-pages/man8/resize2fs.8.html — ext4 may be grown online after its underlying partition is safely enlarged; partition starts must be preserved.
 
 The low-I/O threshold is a deployment policy, not a USB or filesystem guarantee. The current default is 15 seconds of consecutive qualifying 5-second windows, at most 1 MiB combined traffic per window, no in-flight I/O at sampled endpoints, and a 120-second wait limit.

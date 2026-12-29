@@ -1,117 +1,194 @@
 # Deployment
 
-These instructions target a generic Linux gateway with USB Device Mode. Commands use Ubuntu/Debian package names; adapt package management for other distributions. Review kernel, UDC, filesystem, systemd, and SSH support before installation.
+These instructions use Ubuntu/Debian package names on a Linux gateway. The gateway needs Bash 4 or later, systemd, a USB Device Controller (UDC), ConfigFS Mass Storage support, and enough local storage for the staging image. Connect the USB host to a port that supports Device Mode and keep administration on a separate network connection.
 
-## 1. Install dependencies
+For a shorter Chinese guide, see [中文部署说明](deployment.zh-CN.md).
 
-    sudo apt-get update
-    sudo apt-get install --yes exfatprogs exfat-fuse rsync openssh-client util-linux fdisk udev kmod
+## Install dependencies
 
-Local staging uses an exFAT formatter, an exFAT mount driver, loop devices, SSH, rsync, and flock. Install open-iscsi only if selecting the optional iSCSI block backend. The destination server needs SSH, rsync, and coreutils sync.
+```bash
+sudo apt-get update
+sudo apt-get install --yes git exfatprogs exfat-fuse rsync openssh-client util-linux fdisk udev kmod
+```
 
-## 2. Install LunBridge
+Use rsync 3.2 or later on both gateway and server. The server also needs SSH and GNU coreutils with `sync -f`; see [storage server setup](server-setup.md). open-iscsi is needed only for the optional iSCSI backend.
 
-    sudo ./scripts/install.sh
-    sudoedit /etc/lunbridge/lunbridge.conf
+Check USB support using the [environment discovery guide](environment-discovery.md). If ConfigFS is unavailable, check the kernel configuration. On kernels providing the gadget modules:
 
-Set LUNBRIDGE_BACKEND=file and BACKING_FILE to the path of a new local image. Configure STORAGE_SSH_HOST, STORAGE_SSH_USER, STORAGE_SSH_PORT, STORAGE_SSH_IDENTITY, and STORAGE_DESTINATION for a writable server directory. Set ORIGINAL_GADGET_SERVICE when an existing device-mode service must be restored after LunBridge stops.
+```bash
+sudo modprobe libcomposite
+sudo modprobe usb_f_mass_storage
+mountpoint -q /sys/kernel/config || sudo mount -t configfs none /sys/kernel/config
+ls -l /sys/class/udc
+ls -la /sys/kernel/config/usb_gadget
+```
 
-Inspect the available UDC:
+LunBridge expects ConfigFS to be available when it starts. Arrange any required module loading or ConfigFS mounting at boot using the distribution's normal configuration.
 
-    ls -l /sys/class/udc
-    cat /sys/class/udc/*/maximum_speed
+## Install and configure
 
-Leave USB_UDC empty if exactly one UDC exists. Select it explicitly when multiple UDCs are available. Identify any existing gadget and its controlling service before starting LunBridge.
+From the repository root:
 
-## 3. Create a local staging image
+```bash
+sudo ./scripts/install.sh
+sudoedit /etc/lunbridge/lunbridge.conf
+```
 
-Choose a size that fits the gateway and leaves free space for the operating system and other workloads. The helper reserves the image space on the host filesystem, creates a GPT partition table, and formats the new partition as exFAT.
+The installer creates the configuration on first installation and preserves it on later runs. It does not enable or start the service. The configuration is a root-owned shell fragment; use assignments as shown in the [example](../config/lunbridge.conf.example).
 
-    sudo lunbridge-create-image /var/lib/lunbridge/storage.img 80G
+Set the local backend and export destination:
 
-The helper refuses to overwrite an existing pathname. It formats only the newly created image file. Set:
+```bash
+LUNBRIDGE_BACKEND="file"
+BACKING_FILE="/var/lib/lunbridge/storage.img"
+STORAGE_SSH_HOST="storage.example"
+STORAGE_SSH_USER="user"
+STORAGE_SSH_PORT="22"
+STORAGE_SSH_IDENTITY="/path/to/export-key"
+STORAGE_DESTINATION="/srv/lunbridge-export"
+EXPORT_DELETE_AFTER_SYNC="no"
+```
 
-    LUNBRIDGE_BACKEND=file
-    BACKING_FILE=/var/lib/lunbridge/storage.img
+Replace the SSH account, host, identity path, port, and destination with your settings. `STORAGE_SSH_HOST` may be an SSH host alias. Commands run as root, so SSH uses root's client configuration and accessible identities. Set the port explicitly if it differs from 22.
 
-LunBridge attaches the image through a single loop device with partition scanning. Do not create a second loop mapping or mount the image while USB owns it. Changing image capacity requires a verified migration or recreation; extending the file with truncate alone is insufficient.
+Test non-interactive access from that same root context:
 
-## 4. Start and validate USB
+```bash
+sudo ssh -o BatchMode=yes -p 22 -i /path/to/export-key user@storage.example \
+    'rsync --version && test -d /srv/lunbridge-export && test -w /srv/lunbridge-export'
+```
 
-    sudo lunbridge start
-    sudo lunbridge status
+Set `EXPORT_DELETE_AFTER_SYNC=yes` to remove source files after a successful verified export.
 
-Connect the USB Host after status reports gadget=ready or gadget=active. Test device recognition, filesystem read/write, reconnect behavior, and negotiated speed with disposable files. Host application compatibility and throughput require physical testing on the selected equipment.
+Leave `USB_UDC` empty if exactly one UDC exists; otherwise select the controller by name. If an existing service owns the UDC, set `ORIGINAL_GADGET_SERVICE` to its unit name and rerun the installer. LunBridge can stop and restore that service. Other gadgets require their application's own stop procedure.
 
-To stop and restore the original service:
+## Create a staging image
 
-    sudo lunbridge stop
-    sudo lunbridge detach
-    sudo lunbridge restore
+Choose a capacity that fits the gateway and leaves space for the operating system. This example creates an 80 GiB image:
 
-## 5. Boot service and monitoring
+```bash
+sudo lunbridge-create-image /var/lib/lunbridge/storage.img 80G
+```
 
-After validating the configuration:
+The helper reserves space in a new regular file, writes a GPT partition table, and formats one exFAT partition. It refuses to overwrite an existing path. `BACKING_FILE` must refer to the resulting image.
 
-    sudo systemctl enable --now lunbridge.service
-    sudo systemctl status lunbridge.service --no-pager
+LunBridge uses one loop mapping with partition scanning. Mounting the image or creating another mapping while USB owns it can corrupt the filesystem.
 
-The installer preserves an existing administrator configuration unchanged and does not enable or start the service automatically. It uses ORIGINAL_GADGET_SERVICE to create an ordering drop-in. Rerun the installer if that setting changes. If BACKING_FILE resides on a separate filesystem, add an appropriate RequiresMountsFor entry in a systemd drop-in.
+## Start and validate USB
 
-Monitor the active device in a terminal:
+```bash
+sudo systemctl start lunbridge.service
+sudo lunbridge status
+```
 
-    sudo lunbridge monitor
+Connect the host with a data-capable USB cable. `gadget=ready` means the UDC is bound; `gadget=active` means LunBridge has observed an addressed or configured USB state. Check the controller's actual negotiated speed:
 
-It updates one terminal line and reports completed block I/O, not the USB Host application's progress percentage. Its cumulative write total starts when the monitor starts. Ctrl+C exits without changing USB or files.
+```bash
+cat /sys/class/udc/*/current_speed
+```
 
-## 6. Export a completed batch
+Use disposable files to test recognition, read/write, export, and reconnect behavior before using the gateway for important files. `USB_MAX_SPEED` is a requested limit; the host, cable, port, and controller determine the actual speed.
 
-Export is explicit; LunBridge does not infer task completion or export automatically. Finish the host task before running:
+After validation, enable startup at boot:
 
-    sudo lunbridge export
+```bash
+sudo systemctl enable lunbridge.service
+```
 
-The cable can remain connected. The command takes a lifecycle lock, validates the configured backend, and then:
+For an image on a separate filesystem, add a mount dependency with `sudo systemctl edit lunbridge.service`. For example, if the image is under `/srv/lunbridge`:
 
-1. Samples cumulative block-sector counters every 5 seconds. Each interval must remain at or below 1 MiB combined read/write delta with no pending I/O at either sampled endpoint, for 15 consecutive seconds. Activity resets the timer. Absolute counters need not be zero. A 120-second timeout or invalid/reset counters abort before disconnecting or deleting files. This timeout applies only to the gate.
-2. Unbinds USB, confirms the UDC is empty, and releases the backing device before mounting the source filesystem exclusively on the gateway. The mount is read/write only when source cleanup is enabled.
-3. Copies by content checksum. A same-path file with identical content is skipped; different content is replaced by the source file. Destination-only files are retained. Type conflicts fail without recursively removing destination directories.
-4. Runs a separate whole-tree checksum verification and flushes the destination filesystem. Any transfer error, verification error, or difference prevents source deletion.
-5. If EXPORT_DELETE_AFTER_SYNC=yes, deletes only regular files in the recorded batch manifest and flushes the source. Empty directories remain. Partial cleanup failures leave remaining files available for a later export.
-6. Unmounts the source, then reconnects LunBridge if it was bound before export. An unmount failure leaves USB disconnected.
+```ini
+[Unit]
+RequiresMountsFor=/srv/lunbridge
+```
 
-Checksum comparison reads full contents from both sides and can take time even when transfers are skipped. Avoid editing the destination tree during export. A checksum confirms the compared data at that time; it does not protect against later independent changes or storage failure.
+Apply the change with `sudo systemctl daemon-reload`.
 
-The inactivity gate is not proof that the USB Host flushed internal caches. Safe eject on the host remains the strongest option. Use these controls when appropriate:
+## Monitor transfers
 
-    sudo lunbridge wait-idle
-    sudo lunbridge disconnect
-    sudo lunbridge reconnect
+```bash
+sudo lunbridge monitor
+```
 
-## 7. Optional iSCSI backend
+The terminal display updates one line every second. Rates use the active block device's cumulative sector counters and the actual elapsed sampling time. The write total starts when monitoring starts and includes filesystem I/O; it is not the total size of exported files. Ctrl+C stops monitoring without changing the gadget. Redirected output uses separate lines.
 
-Install open-iscsi and configure LUNBRIDGE_BACKEND=iscsi, ISCSI_PORTAL, ISCSI_TARGET_IQN, and ISCSI_LUN. Configure CHAP only if the target requires it. Stop LunBridge and detach the old backend before switching. A dedicated block device must never be mounted or modified by the server while exposed to USB. See docs/server-setup.md for a manually configured LIO target.
+## Export a completed batch
 
-## 8. Tests
+Wait for the USB host's copy task to finish, then run:
 
-On Linux with Bash and rsync 3.2 or later:
+```bash
+sudo lunbridge export
+```
 
-    bash tests/smoke.sh
-    bash tests/install.sh
-    bash tests/export.sh
-    sudo bash tests/local-image.sh
+The cable can remain connected. Export holds a lifecycle lock while it:
 
-The behavior suites use disposable temporary paths and a mock SSH transport. The root-only integration suite creates a reserved temporary image, attaches a loop, mounts exFAT, performs a checksum-verified export, checks source deletion and mount guards, and detaches the loop. It simulates ConfigFS UDC attributes and does not test a physical USB Host.
+1. Waits for the low-I/O gate if USB is bound.
+2. Unbinds the UDC, releases the gadget's backing device, and mounts the first partition exclusively.
+3. Copies the directory tree over SSH/rsync. Matching file contents are skipped; different contents at the same path are replaced. Destination-only files are retained.
+4. Performs a separate checksum verification and syncs the destination filesystem. Transfer or verification failure retains source files.
+5. Deletes the regular files recorded for the batch if `EXPORT_DELETE_AFTER_SYNC=yes`, then syncs the source filesystem. Empty source directories remain.
+6. Unmounts the source and reconnects USB if it was bound before export. An unmount failure leaves USB disconnected.
 
-## 9. Capacity and maintenance
+Checksum comparison reads file contents on both sides and may take time even when no file needs transferring. Avoid editing the destination tree during export. A source cleanup failure can leave some verified files deleted and others retained; a later export can retry the remaining files.
 
-The image cannot exceed free space on the filesystem that contains it. Source deletion releases space inside the image, not host filesystem capacity. Keep adequate free space outside the image for system operation. Never silently create or format a missing production image.
+### Low-I/O settings
 
-Partition resizing is deployment-specific maintenance. Verify adjacency and emptiness, preserve partition starts and identifiers, back up partition metadata and mount configuration, and follow filesystem-specific online/offline resize requirements. No project installer automatically repartitions a disk.
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `EXPORT_IDLE_SECONDS` | `15` | Required consecutive low-I/O time, in 5-second intervals |
+| `EXPORT_IDLE_TIMEOUT` | `120` | Maximum wait for the gate; does not limit copy time |
+| `EXPORT_IDLE_MAX_BYTES_PER_INTERVAL` | `1048576` | Maximum combined read/write bytes per sampled interval |
 
-Keep generated images, source archives, compiled modules, credentials, and machine-specific backups outside Git. Preserve unrelated user files and container data during cleanup.
+Both ends of a qualifying sample must have zero pending I/O. Activity resets the low-I/O timer; cumulative byte counters do not need to be zero. Counter resets or invalid samples abort the operation.
 
-## 10. Uninstall
+Low I/O cannot prove that the host has flushed its caches. Finish the host task before export; use safe eject when available. The separate `wait-idle` command only checks the gate. `disconnect` checks the gate and releases USB; `reconnect` binds it again without mounting or exporting files.
 
-    sudo ./scripts/uninstall.sh
+## Stop and restore
 
-The uninstaller stops LunBridge and removes its executable and systemd unit. Configuration, local images, and exported files are retained. Confirm the original gadget service has returned before removing any deployment data manually.
+```bash
+sudo systemctl stop lunbridge.service
+```
+
+The service removes the gadget and releases the backend. If the configured original gadget service was active before LunBridge took over, it is restored.
+
+For an instance started directly with `lunbridge start`, run `sudo lunbridge stop` followed by `sudo lunbridge detach`. `sudo lunbridge restore` explicitly starts the configured original service even if it was not active before the switch.
+
+## Optional iSCSI backend
+
+Follow [storage server setup](server-setup.md#optional-direct-iscsi-backend) to provision a dedicated LUN. Stop LunBridge and detach the current backend before changing the configuration:
+
+```bash
+sudo apt-get install --yes open-iscsi
+sudo modprobe iscsi_tcp
+```
+
+Set `LUNBRIDGE_BACKEND=iscsi`, `ISCSI_PORTAL`, `ISCSI_TARGET_IQN`, and the numeric `ISCSI_LUN` from the server. Configure `ISCSI_USERNAME` and `ISCSI_PASSWORD` only if the target requires CHAP. See [optional kernel modules](optional-iscsi-modules.md) if `iscsi_tcp` is unavailable.
+
+The LUN must already contain a partition table and an exFAT partition before USB use. The [server guide](server-setup.md#initialize-the-new-lun) includes initialization commands for a new zvol.
+
+## Tests
+
+From the repository root on Linux:
+
+```bash
+bash tests/smoke.sh
+bash tests/install.sh
+bash tests/export.sh
+sudo bash tests/local-image.sh
+```
+
+The installer test uses temporary paths and a mock systemctl. Export tests use disposable files and mock SSH. The root-only image test creates a temporary 128 MiB image and exercises real loop, exFAT mount, checksum, and cleanup operations with simulated ConfigFS attributes. Physical USB compatibility requires a separate host test.
+
+## Capacity and maintenance
+
+Deleting source files frees space inside the image. The image remains allocated on the gateway's host filesystem. Its filesystem capacity is slightly smaller than the configured image size because of partition and filesystem metadata.
+
+To change capacity, export and verify any existing files first, then create a new image at a different path and switch `BACKING_FILE` while the old backend is stopped and detached. Extending the image file alone does not resize its partition or filesystem.
+
+## Uninstall
+
+```bash
+sudo ./scripts/uninstall.sh
+```
+
+The uninstaller attempts to stop LunBridge and detach its backend, then removes its executables and systemd unit. Configuration, images, and exported files are retained. Check for remaining mounts or loop mappings before manually removing an image.
