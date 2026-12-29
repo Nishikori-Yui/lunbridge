@@ -14,14 +14,14 @@ LunBridge is a small USB Mass Storage gateway. Keep the implementation hardware 
 - Keep the USB host and the storage server from mounting the same filesystem at the same time.
 - Treat the Debian storage server as user operated. The project provides commands and checks but never connects to that server.
 - Keep public examples free of private IP addresses, usernames, serial numbers, MAC addresses, and credentials.
-- Keep documentation aligned with the implementation.
+- Keep documentation aligned with the implementation. Maintain README.md as the project overview, docs/guide.md for deployment and operation, and docs/iscsi.md for the optional backend. Update their complete Chinese counterparts together.
 - Before mounting a LUN locally, verify that the gadget UDC is unbound and its backing file is released. Never reconnect while a backend mount remains active.
 - Treat block statistics as cumulative counters. Use bounded deltas for low-I/O gating; do not require the totals to become zero. Low I/O does not prove host-cache flush.
 - Delete source files only after the entire batch passes destination checksum verification and filesystem sync. Preserve sources on transfer or verification failure and test these failure paths with disposable data.
 
 ## Development rules
 
-- Code, comments, command names, and primary documentation are written in English. Maintain the Chinese README and deployment notes.
+- Code, comments, and command names are written in English. Maintain complete English and Chinese documentation together.
 - Use the configured SSH client and deployment-specific host alias when managing a gateway. Do not generate, copy, export, or modify SSH credentials.
 - Never format a real disk, delete user data, alter boot firmware or device trees, change SSH authentication, or change critical network settings without explicit user confirmation.
 - Test writes only against a dedicated image or test volume.
@@ -32,5 +32,6 @@ LunBridge is a small USB Mass Storage gateway. Keep the implementation hardware 
 - scripts/: runtime and installation scripts
 - config/: example configuration
 - systemd/: service units
-- docs/: architecture, deployment, server setup, and troubleshooting
+- README.md / README.zh-CN.md: project overview and quick start
+- docs/: paired English/Chinese guides for deployment and operation, and optional iSCSI/module builds
 - tests/: smoke and disposable export behavior checks
