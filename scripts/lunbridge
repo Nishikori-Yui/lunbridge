@@ -1,0 +1,596 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+readonly CONFIG_FILE="${LUNBRIDGE_CONFIG:-/etc/lunbridge/lunbridge.conf}"
+readonly RUNTIME_DIR="/run/lunbridge"
+readonly GADGET_ROOT="/sys/kernel/config/usb_gadget"
+
+log() { printf '[lunbridge] %s\n' "$*"; }
+die() { printf '[lunbridge] error: %s\n' "$*" >&2; exit 1; }
+need_root() { [[ $EUID -eq 0 ]] || die 'this command must run as root'; }
+
+load_config() {
+    [[ -r "$CONFIG_FILE" ]] || die "missing configuration: $CONFIG_FILE"
+    # The configuration is an administrator-owned shell fragment containing assignments.
+    # shellcheck disable=SC1090
+    source "$CONFIG_FILE"
+    : "${LUNBRIDGE_BACKEND:=file}"
+    : "${ISCSI_PORTAL:=}"
+    : "${ISCSI_TARGET_IQN:=}"
+    : "${ISCSI_LUN:=0}"
+    : "${ISCSI_USERNAME:=}"
+    : "${ISCSI_PASSWORD:=}"
+    : "${BACKING_FILE:=/var/lib/lunbridge/storage.img}"
+    : "${USB_GADGET_NAME:=lunbridge}"
+    : "${USB_ID_VENDOR:=0x1d6b}"
+    : "${USB_ID_PRODUCT:=0x0104}"
+    : "${USB_MANUFACTURER:=LunBridge}"
+    : "${USB_PRODUCT:=LunBridge USB Storage}"
+    : "${USB_SERIAL:=lunbridge}"
+    : "${USB_MAX_SPEED:=super-speed}"
+    : "${USB_UDC:=}"
+    : "${ORIGINAL_GADGET_SERVICE:=}"
+    : "${STORAGE_SSH_HOST:=${FNOS_SSH_HOST:-}}"
+    : "${STORAGE_DESTINATION:=${FNOS_DESTINATION:-/srv/lunbridge-export}}"
+    : "${EXPORT_MOUNTPOINT:=/mnt/lunbridge-export}"
+    : "${EXPORT_DELETE_AFTER_SYNC:=no}"
+    : "${EXPORT_IDLE_SECONDS:=15}"
+    : "${EXPORT_IDLE_TIMEOUT:=120}"
+    : "${EXPORT_IDLE_MAX_BYTES_PER_INTERVAL:=1048576}"
+    : "${STORAGE_SSH_USER:=${FNOS_SSH_USER:-}}"
+    : "${STORAGE_SSH_PORT:=${FNOS_SSH_PORT:-22}}"
+    : "${STORAGE_SSH_IDENTITY:=${FNOS_SSH_IDENTITY:-}}"
+    [[ $USB_GADGET_NAME =~ ^[A-Za-z0-9._-]+$ ]] || die 'USB_GADGET_NAME contains unsupported characters'
+    [[ $STORAGE_DESTINATION == /* ]] || die 'STORAGE_DESTINATION must be an absolute path'
+    local key value
+    for key in EXPORT_IDLE_SECONDS EXPORT_IDLE_TIMEOUT EXPORT_IDLE_MAX_BYTES_PER_INTERVAL; do
+        value=${!key}
+        [[ ${!key} =~ ^[0-9]+$ && ${#value} -lt 11 ]] || die "$key must be a non-negative integer (at most 10 digits)"
+        printf -v "$key" '%d' "$((10#${!key}))"
+    done
+    (( EXPORT_IDLE_SECONDS >= 5 && EXPORT_IDLE_SECONDS % 5 == 0 )) || die 'EXPORT_IDLE_SECONDS must be a positive multiple of 5'
+    (( EXPORT_IDLE_TIMEOUT >= EXPORT_IDLE_SECONDS && EXPORT_IDLE_TIMEOUT % 5 == 0 )) || die 'EXPORT_IDLE_TIMEOUT must be a multiple of 5 at least as large as EXPORT_IDLE_SECONDS'
+    [[ $EXPORT_DELETE_AFTER_SYNC == yes || $EXPORT_DELETE_AFTER_SYNC == no ]] || die 'EXPORT_DELETE_AFTER_SYNC must be yes or no'
+    [[ $EXPORT_MOUNTPOINT == /* ]] || die 'EXPORT_MOUNTPOINT must be an absolute path'
+}
+
+ensure_runtime() { install -d -m 0750 "$RUNTIME_DIR"; }
+
+select_udc() {
+    if [[ -n $USB_UDC ]]; then
+        [[ -e "/sys/class/udc/$USB_UDC" ]] || die "configured UDC not found: $USB_UDC"
+        printf '%s\n' "$USB_UDC"
+        return
+    fi
+    local udc
+    mapfile -t udcs < <(find /sys/class/udc -mindepth 1 -maxdepth 1 -type l -printf '%f\n' 2>/dev/null)
+    [[ ${#udcs[@]} -eq 1 ]] || die "expected one UDC, found ${#udcs[@]}; set USB_UDC in $CONFIG_FILE"
+    printf '%s\n' "${udcs[0]}"
+}
+
+require_configfs() { [[ -d $GADGET_ROOT ]] || die 'USB Gadget ConfigFS is not available'; }
+
+stop_original_service() {
+    [[ -n $ORIGINAL_GADGET_SERVICE ]] || return 0
+    if systemctl is-active --quiet "$ORIGINAL_GADGET_SERVICE"; then
+        printf '1\n' > "$RUNTIME_DIR/original-service-active"
+        log "stopping existing USB device-mode service: $ORIGINAL_GADGET_SERVICE"
+        systemctl stop "$ORIGINAL_GADGET_SERVICE"
+    else
+        rm -f "$RUNTIME_DIR/original-service-active"
+    fi
+}
+
+restore_original_service() {
+    [[ -n $ORIGINAL_GADGET_SERVICE ]] || return 0
+    if [[ -f "$RUNTIME_DIR/original-service-active" ]]; then
+        log "restoring existing USB device-mode service: $ORIGINAL_GADGET_SERVICE"
+        systemctl start "$ORIGINAL_GADGET_SERVICE"
+        rm -f "$RUNTIME_DIR/original-service-active"
+    fi
+}
+
+iscsi_device() {
+    local path="/dev/disk/by-path/ip-$ISCSI_PORTAL-iscsi-$ISCSI_TARGET_IQN-lun-$ISCSI_LUN"
+    [[ -e $path ]] || return 1
+    readlink -f "$path"
+}
+
+attach_iscsi() {
+    [[ -n $ISCSI_PORTAL && -n $ISCSI_TARGET_IQN ]] || die 'ISCSI_PORTAL and ISCSI_TARGET_IQN are required'
+    command -v iscsiadm >/dev/null || die 'iscsiadm is not installed; install open-iscsi'
+    command -v modprobe >/dev/null || die 'modprobe is required to load the iSCSI TCP transport'
+    modprobe iscsi_tcp || die 'cannot load iscsi_tcp for the running kernel; install a matching module first'
+    if ! iscsi_device >/dev/null 2>&1; then
+        log "discovering iSCSI target $ISCSI_TARGET_IQN at $ISCSI_PORTAL"
+        iscsiadm -m discovery -t sendtargets -p "$ISCSI_PORTAL" >/dev/null
+        if [[ -n $ISCSI_USERNAME && -n $ISCSI_PASSWORD ]]; then
+            iscsiadm -m node -T "$ISCSI_TARGET_IQN" -p "$ISCSI_PORTAL" \
+                --op update -n node.session.auth.authmethod -v CHAP \
+                --op update -n node.session.auth.username -v "$ISCSI_USERNAME" \
+                --op update -n node.session.auth.password -v "$ISCSI_PASSWORD"
+        fi
+        iscsiadm -m node -T "$ISCSI_TARGET_IQN" -p "$ISCSI_PORTAL" --login >/dev/null
+    fi
+    local device
+    for _ in {1..20}; do
+        device="$(iscsi_device || true)"
+        [[ -n $device ]] && { printf '%s\n' "$device" > "$RUNTIME_DIR/backend.device"; log "iSCSI block device: $device"; return; }
+        sleep 1
+    done
+    die "iSCSI login succeeded but LUN $ISCSI_LUN did not appear"
+}
+
+attach_file() {
+    [[ -f $BACKING_FILE ]] || die "backing image not found: $BACKING_FILE"
+    local device
+    device="$(losetup --find --show --partscan --nooverlap "$BACKING_FILE")" || die 'cannot attach local image'
+    # One loop device provides partition access and per-image I/O statistics.
+    printf '%s\n' "$device" > "$RUNTIME_DIR/backend.device"
+    log "local image: $BACKING_FILE ($device)"
+}
+
+validate_backend() {
+    local device="$1" backing
+    case $LUNBRIDGE_BACKEND in
+        file)
+            [[ -b $device ]] || die 'local backend is not attached as a loop device; stop and reattach it'
+            backing="$(losetup --noheadings --output BACK-FILE "$device")" || die 'cannot resolve the local loop backing file'
+            [[ $(readlink -f "$backing") == "$(readlink -f "$BACKING_FILE")" ]] || die 'attached loop does not match BACKING_FILE'
+            ;;
+        iscsi)
+            [[ $(iscsi_device) == "$device" ]] || die 'attached device does not match the configured iSCSI target/LUN'
+            ;;
+        *) die "unsupported backend: $LUNBRIDGE_BACKEND" ;;
+    esac
+}
+
+attach() {
+    need_root; load_config; ensure_runtime
+    if [[ -e "$GADGET_ROOT/$USB_GADGET_NAME/UDC" && -n $(cat "$GADGET_ROOT/$USB_GADGET_NAME/UDC") ]]; then
+        validate_backend "$(cat "$RUNTIME_DIR/backend.device")"
+        log 'backend already attached to an active gadget'
+        return
+    fi
+    case $LUNBRIDGE_BACKEND in
+        file)
+            attach_file
+            ;;
+        iscsi) attach_iscsi ;;
+        *) die "unsupported backend: $LUNBRIDGE_BACKEND" ;;
+    esac
+    log 'backend attached'
+}
+
+create_gadget() {
+    local device udc root config function
+    device="$(cat "$RUNTIME_DIR/backend.device" 2>/dev/null || true)"
+    [[ -n $device ]] || die 'attach a backend before starting the gadget'
+    [[ -e $device ]] || die "backend path does not exist: $device"
+    assert_backend_unmounted
+    udc="$(select_udc)"
+    root="$GADGET_ROOT/$USB_GADGET_NAME"
+    config="$root/configs/c.1"
+    function="$root/functions/mass_storage.0"
+    [[ ! -e $root ]] || die "gadget already exists: $USB_GADGET_NAME"
+
+    mkdir "$root"
+    printf '%s\n' "$USB_ID_VENDOR" > "$root/idVendor"
+    printf '%s\n' "$USB_ID_PRODUCT" > "$root/idProduct"
+    printf '%s\n' "$USB_MAX_SPEED" > "$root/max_speed"
+    mkdir -p "$root/strings/0x409" "$config/strings/0x409" "$function/lun.0"
+    printf '%s\n' "$USB_MANUFACTURER" > "$root/strings/0x409/manufacturer"
+    printf '%s\n' "$USB_PRODUCT" > "$root/strings/0x409/product"
+    printf '%s\n' "$USB_SERIAL" > "$root/strings/0x409/serialnumber"
+    printf '%s\n' '0xe0' > "$config/bmAttributes"
+    printf '%s\n' '2' > "$config/MaxPower"
+    printf '%s\n' '0' > "$function/stall"
+    printf '%s\n' '0' > "$function/lun.0/ro"
+    printf '%s\n' '1' > "$function/lun.0/removable"
+    printf '%s\n' "$device" > "$function/lun.0/file"
+    ln -s "$function" "$config/mass_storage.0"
+    printf '%s\n' "$udc" > "$root/UDC"
+    printf '%s\n' "$root" > "$RUNTIME_DIR/gadget.root"
+    printf '%s\n' "$udc" > "$RUNTIME_DIR/udc"
+    log "USB gadget active on $udc"
+}
+
+assert_backend_unmounted() {
+    local device partition devices
+    device="$(cat "$RUNTIME_DIR/backend.device")"
+    validate_backend "$device"
+    devices="$(lsblk -nrpo NAME "$device")" || die 'cannot inspect backend mounts'
+    while read -r partition; do
+        if findmnt -rn -S "$partition" >/dev/null; then
+            die "backend is mounted; refusing USB connection: $partition"
+        fi
+    done <<< "$devices"
+    if mountpoint -q "$EXPORT_MOUNTPOINT"; then
+        die "export mount is still active: $EXPORT_MOUNTPOINT"
+    fi
+}
+
+remove_gadget() {
+    local root="$GADGET_ROOT/$USB_GADGET_NAME"
+    [[ -e $root ]] || return 0
+    unbind_gadget
+    rm -f "$root/configs/c.1/mass_storage.0"
+    rmdir "$root/functions/mass_storage.0" "$root/configs/c.1/strings/0x409" \
+        "$root/configs/c.1" "$root/strings/0x409" "$root"
+    rm -f "$RUNTIME_DIR/gadget.root" "$RUNTIME_DIR/udc"
+}
+
+unbind_gadget() {
+    local root="$GADGET_ROOT/$USB_GADGET_NAME"
+    [[ -e $root ]] || die 'LunBridge gadget is not present'
+    # ConfigFS needs a real store operation: a zero-byte printf does nothing.
+    if [[ -n $(cat "$root/UDC") ]]; then printf '\n' > "$root/UDC"; fi
+    [[ -z $(cat "$root/UDC") ]] || die 'USB gadget did not unbind; refusing filesystem access'
+    printf '\n' > "$root/functions/mass_storage.0/lun.0/file"
+    [[ -z $(cat "$root/functions/mass_storage.0/lun.0/file") ]] || die 'gadget did not release its backing device'
+    rm -f "$RUNTIME_DIR/udc"
+    log 'USB disconnected and backing device released'
+}
+
+bind_gadget() {
+    local root="$GADGET_ROOT/$USB_GADGET_NAME"
+    [[ -e $root ]] || { start; return; }
+    local current udc device
+    assert_backend_unmounted
+    current="$(cat "$root/UDC")"
+    if [[ -n $current ]]; then
+        [[ $(cat "$root/functions/mass_storage.0/lun.0/file") == "$(cat "$RUNTIME_DIR/backend.device")" ]] || die 'active gadget backing differs from the configured backend; stop before switching'
+        log "USB gadget already bound on $current"
+        return
+    fi
+    device="$(cat "$RUNTIME_DIR/backend.device")"
+    printf '%s\n' "$device" > "$root/functions/mass_storage.0/lun.0/file"
+    udc="$(select_udc)"
+    printf '%s\n' "$udc" > "$root/UDC"
+    [[ $(cat "$root/UDC") == "$udc" ]] || die 'USB gadget did not bind'
+    printf '%s\n' "$root" > "$RUNTIME_DIR/gadget.root"
+    printf '%s\n' "$udc" > "$RUNTIME_DIR/udc"
+    log "USB gadget reconnected on $udc"
+}
+
+start() {
+    need_root; load_config; ensure_runtime; require_configfs
+    if [[ -e "$GADGET_ROOT/$USB_GADGET_NAME" ]]; then
+        bind_gadget
+        return
+    fi
+    attach
+    stop_original_service
+    if ! create_gadget; then
+        restore_original_service
+        exit 1
+    fi
+}
+
+stop() {
+    need_root; load_config; ensure_runtime; require_configfs
+    remove_gadget
+    restore_original_service
+    log 'USB gadget stopped'
+}
+
+disconnect() {
+    need_root; load_config; ensure_runtime; require_configfs
+    local device
+    device="$(cat "$RUNTIME_DIR/backend.device")"
+    wait_for_idle "$device"
+    unbind_gadget
+}
+
+reconnect() {
+    need_root; load_config; ensure_runtime; require_configfs
+    bind_gadget
+}
+
+detach() {
+    need_root; load_config; ensure_runtime
+    [[ ! -e "$GADGET_ROOT/$USB_GADGET_NAME" ]] || die 'stop the USB gadget before detaching the backend'
+    if [[ -f "$RUNTIME_DIR/backend.device" ]]; then
+        local device
+        device="$(cat "$RUNTIME_DIR/backend.device")"
+        assert_backend_unmounted
+        if [[ $LUNBRIDGE_BACKEND == file ]]; then
+            losetup --detach "$device" || die 'cannot detach local loop device'
+            udevadm settle
+        elif [[ $LUNBRIDGE_BACKEND == iscsi && -n $ISCSI_TARGET_IQN && -n $ISCSI_PORTAL ]]; then
+            iscsiadm -m node -T "$ISCSI_TARGET_IQN" -p "$ISCSI_PORTAL" --logout >/dev/null || die 'cannot log out of iSCSI'
+        fi
+    fi
+    rm -f "$RUNTIME_DIR/backend.device"
+    log 'backend detached'
+}
+
+ensure_usb_host_disconnected() {
+    local root="$GADGET_ROOT/$USB_GADGET_NAME"
+    [[ ! -e $root ]] || {
+        [[ -z $(cat "$root/UDC") && -z $(cat "$root/functions/mass_storage.0/lun.0/file") ]] || die 'USB gadget still owns the backend; refusing filesystem access'
+    }
+}
+
+read_io_sample() {
+    local stat_file="$1" entry
+    local -a fields
+    read -r -a fields < "$stat_file" || die 'cannot read block I/O counters'
+    (( ${#fields[@]} >= 11 )) || die 'incomplete block I/O counters'
+    for entry in "${fields[2]}" "${fields[6]}" "${fields[8]}"; do
+        [[ $entry =~ ^[0-9]+$ ]] || die 'invalid block I/O counters'
+    done
+    IO_READS=${fields[2]}; IO_WRITES=${fields[6]}; IO_PENDING=${fields[8]}
+}
+
+wait_for_idle() {
+    local device="$1" block_name stat_file prev_reads prev_writes prev_pending delta_bytes idle=0 elapsed=0
+    block_name="$(basename "$(readlink -f "$device")")"
+    stat_file="/sys/block/$block_name/stat"
+    [[ -r $stat_file ]] || die "cannot read block I/O counters: $stat_file"
+    read_io_sample "$stat_file"
+    prev_reads=$IO_READS; prev_writes=$IO_WRITES; prev_pending=$IO_PENDING
+    log "waiting for ${EXPORT_IDLE_SECONDS}s of low I/O (<= ${EXPORT_IDLE_MAX_BYTES_PER_INTERVAL} bytes/5s; no pending I/O; timeout ${EXPORT_IDLE_TIMEOUT}s)"
+    while (( idle < EXPORT_IDLE_SECONDS )); do
+        (( elapsed < EXPORT_IDLE_TIMEOUT )) || die "low-I/O gate timed out after ${EXPORT_IDLE_TIMEOUT}s; USB and source files were left intact"
+        sleep 5
+        elapsed=$((elapsed + 5))
+        read_io_sample "$stat_file"
+        (( IO_READS >= prev_reads && IO_WRITES >= prev_writes )) || die 'block counters reset; refusing disconnect'
+        delta_bytes=$(((IO_READS - prev_reads + IO_WRITES - prev_writes) * 512))
+        if (( delta_bytes <= EXPORT_IDLE_MAX_BYTES_PER_INTERVAL && IO_PENDING == 0 && prev_pending == 0 )); then
+            idle=$((idle + 5))
+        else
+            idle=0
+        fi
+        log "low I/O ${idle}/${EXPORT_IDLE_SECONDS}s: ${delta_bytes} bytes/5s, ${IO_PENDING} pending"
+        prev_reads=$IO_READS; prev_writes=$IO_WRITES; prev_pending=$IO_PENDING
+    done
+    log 'low-I/O gate passed; host cache flush cannot be inferred from these counters'
+}
+
+backend_partition() {
+    local device="$1"
+    lsblk -nrpo NAME,TYPE "$device" 2>/dev/null | awk '$2 == "part" { print $1; exit }'
+}
+
+remote_shell_quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\"'\\\"'/g")"
+}
+
+sync_to_storage() {
+    local source="$1" destination="$2" check_output
+    [[ -n $STORAGE_SSH_HOST ]] || die 'STORAGE_SSH_HOST is required for export'
+    local quoted_destination ssh_target="$STORAGE_SSH_HOST"
+    quoted_destination="$(remote_shell_quote "$destination")"
+    local -a ssh_args=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new)
+    [[ -z $STORAGE_SSH_USER ]] || ssh_target="$STORAGE_SSH_USER@$ssh_target"
+    ssh_args+=(-p "$STORAGE_SSH_PORT")
+    [[ -z $STORAGE_SSH_IDENTITY ]] || ssh_args+=(-i "$STORAGE_SSH_IDENTITY")
+    ssh -n "${ssh_args[@]}" "$ssh_target" "mkdir -p -- $quoted_destination && test -w $quoted_destination" || return
+    local rsync_rsh
+    printf -v rsync_rsh '%q ' ssh "${ssh_args[@]}"
+    # Checksums, rather than timestamps, select files. Normal rsync replacement
+    # keeps the old destination until the received temporary file is complete.
+    rsync -rltc --omit-dir-times --protect-args --fsync --human-readable --info=progress2,stats2 \
+        -e "$rsync_rsh" "$source/" "$ssh_target:$destination/" || return
+    check_output="$(mktemp "$RUNTIME_DIR/export-check.XXXXXX")" || return
+    if ! rsync -rnc --protect-args -e "$rsync_rsh" --itemize-changes --out-format='%i %n%L' \
+        "$source/" "$ssh_target:$destination/" > "$check_output"; then
+        rm -f "$check_output"
+        log 'verification command failed; source files retained'
+        return 1
+    fi
+    if [[ -s $check_output ]]; then
+        cat "$check_output" >&2
+        rm -f "$check_output"
+        log 'remote checksum mismatch; source files retained'
+        return 1
+    fi
+    rm -f "$check_output"
+    # Flush the destination filesystem, including files skipped by this run.
+    ssh -n "${ssh_args[@]}" "$ssh_target" "sync -f -- $quoted_destination" || return
+    log 'destination checksum verification and filesystem sync passed'
+}
+
+delete_exported_files() {
+    local mountpoint="$1" manifest="$2" relative count=0
+    while IFS= read -r -d '' relative; do
+        [[ $relative == ./* && $relative != *'/../'* ]] || die 'invalid source manifest entry'
+        rm -- "$mountpoint/$relative" || return
+        count=$((count + 1))
+    done < "$manifest"
+    sync -f "$mountpoint" || return
+    log "deleted $count verified source files; directory hierarchy retained"
+}
+
+mount_exfat() {
+    local options="$1" device="$2" mountpoint="$3"
+    if grep -qw exfat /proc/filesystems 2>/dev/null; then
+        mount -t exfat -o "$options" "$device" "$mountpoint"
+    elif command -v mount.exfat-fuse >/dev/null 2>&1; then
+        mount.exfat-fuse -o "$options" "$device" "$mountpoint"
+    else
+        die 'no exFAT mount support; install exfat-fuse or an exfat kernel driver'
+    fi
+}
+
+do_export() (
+    # A subshell keeps cleanup state alive until its EXIT trap has completed.
+    need_root; load_config; ensure_runtime; require_configfs
+    local device partition mounted=0 gadget_stopped=0 was_bound=0 manifest=''
+    cleanup_export() {
+        local rc=$?
+        trap - EXIT
+        if [[ $mounted -eq 1 ]]; then
+            if umount "$EXPORT_MOUNTPOINT"; then
+                mounted=0
+            else
+                log 'unmount failed; USB left disconnected to prevent concurrent filesystem access'
+                exit 1
+            fi
+        fi
+        [[ -z $manifest ]] || rm -f "$manifest"
+        if [[ $gadget_stopped -eq 1 && $was_bound -eq 1 ]]; then
+            bind_gadget || rc=1
+        fi
+        exit "$rc"
+    }
+    trap cleanup_export EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    device="$(cat "$RUNTIME_DIR/backend.device" 2>/dev/null || true)"
+    [[ -n $device ]] || die 'no backend is attached'
+    validate_backend "$device"
+    partition="$(backend_partition "$device")"
+    [[ -n $partition ]] || die "no partition found on backend: $device"
+    assert_backend_unmounted
+    if [[ -e "$GADGET_ROOT/$USB_GADGET_NAME" ]]; then
+        [[ -z $(cat "$GADGET_ROOT/$USB_GADGET_NAME/UDC") ]] || was_bound=1
+        if [[ $was_bound -eq 1 ]]; then wait_for_idle "$device"; fi
+        gadget_stopped=1
+        unbind_gadget
+    fi
+    ensure_usb_host_disconnected
+    install -d -m 0750 "$EXPORT_MOUNTPOINT"
+    # Exclusive ownership and one mount avoid an unsafe FUSE remount. No source
+    # files are removed until the complete batch passes remote verification.
+    local options=ro,nosuid,nodev,noexec
+    [[ $EXPORT_DELETE_AFTER_SYNC != yes ]] || options=rw,nosuid,nodev,noexec
+    mount_exfat "$options" "$partition" "$EXPORT_MOUNTPOINT" || die 'cannot mount the export filesystem'
+    mounted=1
+    manifest="$(mktemp "$RUNTIME_DIR/export-files.XXXXXX")" || die 'cannot create the batch manifest'
+    (cd "$EXPORT_MOUNTPOINT" && find . -type f -print0) > "$manifest" || die 'cannot enumerate source files'
+    log "syncing $partition to $STORAGE_SSH_HOST:$STORAGE_DESTINATION"
+    sync_to_storage "$EXPORT_MOUNTPOINT" "$STORAGE_DESTINATION" || die 'export/verification failed; no source files deleted'
+    if [[ $EXPORT_DELETE_AFTER_SYNC == yes ]]; then
+        log 'whole-batch verification passed; deleting verified source files'
+        delete_exported_files "$EXPORT_MOUNTPOINT" "$manifest" || die 'source cleanup failed; inspect the remaining files before retrying'
+        [[ -z $(find "$EXPORT_MOUNTPOINT" -type f -print -quit) ]] || die 'source files remain; export is incomplete'
+    else
+        log 'source deletion disabled; files retained'
+    fi
+    umount "$EXPORT_MOUNTPOINT" || die 'cannot unmount the export filesystem'
+    mounted=0
+    if [[ $was_bound -eq 1 ]]; then bind_gadget || die 'cannot reconnect USB after export'; fi
+    gadget_stopped=0
+    log 'export complete'
+)
+
+status() {
+    need_root; load_config; ensure_runtime
+    printf 'config=%s\n' "$CONFIG_FILE"
+    printf 'backend=%s\n' "$LUNBRIDGE_BACKEND"
+    if [[ $LUNBRIDGE_BACKEND == file ]]; then printf 'image=%s\n' "$BACKING_FILE"; fi
+    if [[ -f "$RUNTIME_DIR/backend.device" ]]; then printf 'backend_device=%s\n' "$(cat "$RUNTIME_DIR/backend.device")"; else echo 'backend_device=detached'; fi
+    if [[ -e "$GADGET_ROOT/$USB_GADGET_NAME" ]]; then
+        local gadget_udc udc_state
+        gadget_udc="$(cat "$GADGET_ROOT/$USB_GADGET_NAME/UDC" 2>/dev/null || true)"
+        udc_state="$(cat /sys/class/udc/*/state 2>/dev/null | head -n 1 || true)"
+        if [[ -n $gadget_udc && ( $udc_state == configured || $udc_state == addressed ) ]]; then
+            printf 'gadget=%s\n' active
+        elif [[ -n $gadget_udc ]]; then
+            printf 'gadget=%s\n' ready
+        else
+            printf 'gadget=%s\n' disconnected
+        fi
+        printf 'udc=%s\n' "$gadget_udc"
+        printf 'backing=%s\n' "$(cat "$GADGET_ROOT/$USB_GADGET_NAME/functions/mass_storage.0/lun.0/file" 2>/dev/null || true)"
+    else
+        echo 'gadget=inactive'
+    fi
+    if [[ $LUNBRIDGE_BACKEND == iscsi ]] && command -v iscsiadm >/dev/null; then iscsiadm -m session 2>/dev/null || true; fi
+}
+
+idle_check() {
+    need_root; load_config; ensure_runtime
+    local device
+    device="$(cat "$RUNTIME_DIR/backend.device" 2>/dev/null || true)"
+    [[ -n $device ]] || die 'no backend is attached'
+    validate_backend "$device"
+    wait_for_idle "$device"
+}
+
+monitor() (
+    need_root; load_config; ensure_runtime
+    local device stat_file prev_reads prev_writes prev_time now time_rest line
+    device="$(cat "$RUNTIME_DIR/backend.device")"
+    validate_backend "$device"
+    stat_file="/sys/block/$(basename "$device")/stat"
+    read_io_sample "$stat_file"
+    prev_reads=$IO_READS; prev_writes=$IO_WRITES
+    local start_writes=$IO_WRITES
+    read -r prev_time time_rest < /proc/uptime
+    trap 'printf "\n"; exit 0' INT TERM
+    printf 'Monitoring %s (Ctrl+C to stop)\n' "$device"
+    while sleep 1; do
+        read_io_sample "$stat_file"
+        read -r now time_rest < /proc/uptime
+        (( IO_READS >= prev_reads && IO_WRITES >= prev_writes )) || die 'block counters reset; restart monitor'
+        line="$(awk -v t="$now" -v pt="$prev_time" -v r="$((IO_READS-prev_reads))" \
+            -v w="$((IO_WRITES-prev_writes))" -v total="$((IO_WRITES-start_writes))" -v pending="$IO_PENDING" \
+            'BEGIN {dt=t-pt; if(dt<=0) dt=1; printf "write %.2f MiB/s | read %.2f MiB/s | written %.2f GiB | pending %d", w/2048/dt,r/2048/dt,total/2097152,pending}')"
+        # A terminal uses one line; redirected logs remain plain text.
+        if [[ -t 1 ]]; then printf '\r\033[K%s' "$line"; else printf '%s\n' "$line"; fi
+        prev_reads=$IO_READS; prev_writes=$IO_WRITES; prev_time=$now
+    done
+)
+
+restore() {
+    need_root; load_config; ensure_runtime; require_configfs
+    remove_gadget
+    if [[ -n $ORIGINAL_GADGET_SERVICE ]]; then
+        systemctl start "$ORIGINAL_GADGET_SERVICE"
+        log "restored $ORIGINAL_GADGET_SERVICE"
+    fi
+}
+
+help_text() {
+    cat <<'EOF'
+Usage: lunbridge <command>
+
+Commands:
+  attach   Attach the local disk image as a loop device, or log in to iSCSI
+  start    Attach the backend and export it through USB Mass Storage ConfigFS
+  status   Show backend, gadget, UDC, and optional iSCSI session state
+  monitor  Show per-image/block-device throughput on one terminal line
+  stop     Disconnect the USB gadget and restore the existing gadget service
+  disconnect Softly disconnect the USB host while retaining the LunBridge gadget
+  reconnect  Reconnect a softly disconnected LunBridge gadget
+  detach   Release the local loop device or iSCSI session after the gadget stops
+  export   Wait for low I/O, disconnect USB, checksum-copy to the server, optionally delete, reconnect
+  wait-idle Wait until the configured low-I/O gate passes; makes no changes
+  restore  Stop LunBridge and start the configured original gadget service
+  help     Show this help
+EOF
+}
+
+main() {
+    local command="$1"
+    case $command in
+        help|-h|--help|status|monitor) ;;
+        *)
+            need_root; ensure_runtime
+            # One lifecycle operation at a time, including the entire export.
+            exec 9>"$RUNTIME_DIR/operation.lock"
+            flock -n 9 || die 'another LunBridge operation is running'
+            ;;
+    esac
+    case $command in
+        attach) attach ;;
+        start) start ;;
+        status) status ;;
+        monitor) monitor ;;
+        stop) stop ;;
+        disconnect) disconnect ;;
+        reconnect) reconnect ;;
+        detach) detach ;;
+        export) do_export ;;
+        wait-idle) idle_check ;;
+        restore) restore ;;
+        help|-h|--help) help_text ;;
+        *) die "unknown command: $command" ;;
+    esac
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "${1:-help}"; fi

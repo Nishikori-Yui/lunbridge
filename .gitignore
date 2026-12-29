@@ -1,0 +1,22 @@
+# Deployment data and secrets
+*.img
+*.qcow2
+*.conf.local
+.env
+.env.*
+*.pem
+id_ed25519*
+# Reproducible kernel build artifacts and source archives
+*.ko
+*.o
+*.a
+*.mod
+*.mod.c
+*.cmd
+Module.symvers
+modules.order
+*.tbz2
+*.tar.gz
+*.tar.xz
+build/
+.DS_Store

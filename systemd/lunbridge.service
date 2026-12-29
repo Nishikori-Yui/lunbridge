@@ -1,0 +1,17 @@
+[Unit]
+Description=LunBridge USB to network block storage gateway
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/var/lib/lunbridge
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/lunbridge start
+ExecStop=/usr/local/sbin/lunbridge stop
+ExecStopPost=/usr/local/sbin/lunbridge detach
+TimeoutStartSec=45
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,45 @@
+# Copy this file to /etc/lunbridge/lunbridge.conf and edit the values.
+# Do not commit a file containing real addresses, credentials, or serial numbers.
+
+# Supported values: iscsi, file
+LUNBRIDGE_BACKEND="file"
+
+# Optional iSCSI backend; unused when LUNBRIDGE_BACKEND=file.
+ISCSI_PORTAL="192.0.2.10:3260"
+ISCSI_TARGET_IQN="iqn.2026-01.example:lunbridge"
+ISCSI_LUN="0"
+
+# Optional CHAP. Leave both empty when the target uses ACL-only access.
+ISCSI_USERNAME=""
+ISCSI_PASSWORD=""
+
+# Local GPT/exFAT image. Create it with scripts/create-local-image.sh.
+BACKING_FILE="/var/lib/lunbridge/storage.img"
+
+# ConfigFS gadget identity.
+USB_GADGET_NAME="lunbridge"
+USB_ID_VENDOR="0x1d6b"
+USB_ID_PRODUCT="0x0104"
+USB_MANUFACTURER="LunBridge"
+USB_PRODUCT="LunBridge USB Storage"
+USB_SERIAL="lunbridge"
+USB_MAX_SPEED="super-speed"
+USB_UDC=""
+
+# Set to the existing USB device-mode service when it should be restored.
+ORIGINAL_GADGET_SERVICE=""
+
+# Batch export after the USB host finishes copying; export disconnects USB.
+STORAGE_SSH_HOST=""
+STORAGE_SSH_USER=""
+STORAGE_SSH_PORT="22"
+STORAGE_SSH_IDENTITY=""
+STORAGE_DESTINATION="/srv/lunbridge-export"
+EXPORT_MOUNTPOINT="/mnt/lunbridge-export"
+# Set to yes to delete source files only after rsync verification succeeds.
+EXPORT_DELETE_AFTER_SYNC="no"
+# Low-I/O gate: cumulative counter deltas, not absolute totals.
+EXPORT_IDLE_SECONDS="15"
+EXPORT_IDLE_TIMEOUT="120"
+# Maximum combined read/write bytes in each 5-second sample window.
+EXPORT_IDLE_MAX_BYTES_PER_INTERVAL="1048576"
